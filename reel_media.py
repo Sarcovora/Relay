@@ -241,6 +241,10 @@ if __name__=='__main__':
     parser.add_argument('--ocr',action='store_true')
     args=parser.parse_args()
     try:
-        print(json.dumps(local_clip(args.local,args.ocr) if args.local else inspect(args.url,ocr=args.ocr)))
+        if args.local: result=local_clip(args.local,args.ocr)
+        else:
+            import check  # Imported here: check builds on this module.
+            result=check.check(args.url,ocr=args.ocr)
+        print(json.dumps(result))
     except (ValueError,OSError,sp.SubprocessError):
         parser.exit(1,'Local clip unavailable, invalid or over limits.\n' if args.local else 'Cannot resolve public link. Request a direct permalink or screenshot.\n')

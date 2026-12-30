@@ -22,12 +22,24 @@ def terminable():
         yield
     finally:signal.signal(signal.SIGTERM,signal.SIG_DFL)
 
+def direct(url,ocr):
+    """Direct evidence, or a record that still holds the link when a share cannot be resolved."""
+    try:return p.m.inspect(url,ocr=True) if ocr else p.m.inspect(url)
+    except (OSError,sp.SubprocessError):state='recoverable'
+    except ValueError:
+        p.m.resolve(url,lambda share:p.m.HOST+'/reel/x/')  # Re-raises when the input itself is unsupported.
+        state='unavailable'
+    url = url.split('#', 1)[0].split('?', 1)[0]
+    return p.explain(dict(url=url,caption='',warnings=[],status='waiting',access_gap='link_unresolved'),state,'link_unresolved')
+
 @terminable()
-def check(url,*,read_text=False):
+def check(url,*,read_text=False,ocr=False):
+    """Extract evidence; play the public page signed out once if speech or visuals are missing."""
     import quality
-    result=p.m.inspect(url)
+    result=direct(url,ocr)
     try:
-        result=p.route(result,browser)
+        if 'recovery' not in result:result=p.route(result,browser)
+        if p.missing(result) and 'recovery' not in result:result=p.explain(result,'recoverable','no_result')
         if read_text and result.get('frames') and not result.get('ocr'):
             try:
                 raw=sp.check_output(['tesseract',result['frames'],'stdout','--psm','11'],timeout=10,stderr=sp.DEVNULL)
@@ -99,5 +111,5 @@ if __name__=='__main__':
         for u in sys.argv[1:]:
             if u=='--ocr':continue
             r=check(u,read_text='--ocr' in sys.argv[1:])
-            try:print(json.dumps({k:r.get(k) for k in ['route','status','seconds','review']}|{'speech_words':len(r.get('speech_en','').split()),'frames':bool(r.get('frames'))}),flush=True)
+            try:print(json.dumps({k:r.get(k) for k in ['route','status','seconds','recovery','review']}|{'speech_words':len(r.get('speech_en','').split()),'frames':bool(r.get('frames'))}),flush=True)
             finally:p.discard(r)
