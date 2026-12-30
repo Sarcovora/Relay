@@ -17,6 +17,25 @@ Run from a clone on macOS or Linux. Use Python 3.11+ with SQLite. The main suite
 
 The offline DM demo checks identity, durable receipts, restarts and lost acknowledgments using temporary files. `dm/bridge.py` accepts an injected resolver and analyzer for queued work. `pilot.py` stops at the queue. Run `python3 -B dm/roundtrip.py` from the repository root to process synthetic messages through the bridge and inspect the checks for replay, preserved notes and blocked links. It reopens temporary SQLite files and simulates a lost acknowledgment; it does not run a background worker or contact Discord. There is no connected bot or automatic delivery. Use **fresh disposable databases** for this pilot. Never point it at the main library or replay legacy pending jobs: old messages without IDs cannot reliably be distinguished from a new note. The suite documents that ambiguity as an expected failure.
 
+### Local automatic inbox (macOS/Linux)
+
+Use a fresh, owner-only local directory for each inbox. Keep `queue.sqlite3` and `relay.sqlite3` together; never mix message ID namespaces, replace one file independently or use your main library. Both files contain plaintext. Run from the repository root:
+
+    inbox=$(mktemp -d)
+    python3 -B dm/worker.py "$inbox" &
+    worker=$!
+    printf '%s\n' '{"message_id":"101","url":"https://www.instagram.com/reel/SYNTH_A/","note":"practice"}' | python3 -B dm/worker.py "$inbox" --submit
+    # Once processed:
+    python3 -B dm/worker.py "$inbox" --waiting
+    kill -TERM "$worker"
+    wait "$worker"
+
+Use a permanent private directory (0700) instead of mktemp for ongoing local use. Submit one object (up to 16 KiB, digit-string ID, canonical Reel or share URL, note up to 500 characters). Replaying an ID returns the first receipt; use a new ID for another note. A receipt means saved, not analyzed. Run one worker per folder; restart the same command after interruption. It polls every quarter second, finishes the current job on TERM, and recovers abandoned jobs after the 300-second lease. `--drain` processes only currently due work. Failed adapters retry after 10 seconds, up to three attempts in all. Use `--retry 1` for waiting job 1 after fixing the cause.
+
+By default no network or interpretation runs: permalinks are captured and wait for analysis; unresolved shares wait after retries. To prepare drafts automatically, supply `--analyzer PATH` and for share links `--resolver PATH` to the worker. These are **trusted operator-owned Python scripts**, not message fields. Each runs with your privileges via Python `-I -B`, not in a sandbox. Only use reviewed single-process scripts with small outputs and no external side effects. They receive private data; do not log it. Each reads one JSON value on stdin and emits one JSON value on stdout. Resolver: share URL string → canonical permalink string. Analyzer: `{url, sources: [{kind, body}]}` → `{title, tags, outcome, next_step}` (tags are strings in a list), or null to wait. `--timeout` limits each invocation (default 30 seconds, range 1–90). No Discord credentials, delivery, auto-start service or external analysis provider are included.
+
+Run `(cd dm && python3 -B -m unittest test_worker)` for the process-level acceptance checks, also included in DM test discovery.
+
 `discover.py --db PATH` ranks pairs of prepared captures by specific shared tags, with source IDs and reasons. It reads an existing database without changing it. Scores are suggestions. Review the match before applying a lesson. For a phone sharing trial, send the same test links by shortcut and DM in separate runs. Count expected vs. saved IDs, extra jobs for replayed events, and seconds from share to receipt. Keep timing and feedback private. No phone integration is bundled.
 
 `mirror.py` generates a private Markdown reading vault from the default database and cards. Use a dedicated, empty `~/Relay` directory with a `.relay-vault` marker file, outside this checkout. Run `python3 -B mirror.py` after adding captures. Generated pages contain private data and are refreshed on each run; keep personal edits separate.
