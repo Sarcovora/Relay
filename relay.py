@@ -10,6 +10,8 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+import youtube_intake
+
 DEFAULT = Path.home() / '.hermes/relay/relay.sqlite3'
 APP_ID = 0x524C4159  # 'RLAY', stored in the SQLite header
 VERSION = 1
@@ -70,11 +72,14 @@ def check_file(path):
 
 def open_db(path):
     path = Path(path).expanduser()
-    check_file(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    os.close(fd)
-    db = sqlite3.connect(path, timeout=8)
+    if str(path) == ":memory:":
+        db = sqlite3.connect(":memory:")
+    else:
+        check_file(path)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+        db = sqlite3.connect(path, timeout=8)
     try:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
@@ -91,13 +96,31 @@ def open_db(path):
     return db
 
 
+def identify(url):
+    """(canonical URL, deduplication key, timestamp or None). The key is stored as the shortcode."""
+    if youtube_intake.is_youtube(url):
+        link=youtube_intake.parse_url(url)
+        return link['url'],link['key'],link['timestamp']  # Its ':' cannot occur in an Instagram shortcode.
+    url=instagram(url)
+    return url,url.split('/')[-2],None
+
+
 def canonical(url):
+    return identify(url)[0]
+
+
+def with_timestamp(url):
+    """The canonical URL, still carrying the timestamp of a YouTube link. capture accepts it."""
+    return youtube_intake.parse_url(url)['timestamp_url'] if youtube_intake.is_youtube(url) else instagram(url)
+
+
+def instagram(url):
     if not isinstance(url,str) or len(url)>4096 or any(ord(c)<33 for c in url):
-        raise ValueError('Expected a single Instagram permalink')
+        raise ValueError('Expected a single Instagram permalink or YouTube link')
     u = urlsplit(url)
     m = re.fullmatch(r'/(?:reels?|p)/([A-Za-z0-9_-]{1,80})/?', u.path)
     if u.scheme!='https' or u.netloc.lower() not in ('instagram.com','www.instagram.com','m.instagram.com') or not m:
-        raise ValueError('Use a direct HTTPS Instagram reel or post permalink')
+        raise ValueError('Use a direct HTTPS Instagram reel or post permalink, or a YouTube video link')
     return 'https://www.instagram.com/' + ('p/' if u.path.startswith('/p/') else 'reel/') + m[1] + '/'
 
 
@@ -122,14 +145,17 @@ def view(db,key):
     item=dict(item); sources,drafts,decisions=(rows(db,t,key) for t in ('sources','analyses','decisions'))
     for field,kind in (('note','note'),('content','text')):
         item[field]=next((s['body'] for s in reversed(sources) if s['kind']==kind),'')
+    if youtube_intake.is_youtube(item['url']):
+        item.update(youtube_intake.recall([s['body'] for s in sources if s['kind']=='note']))
     # Keyword templates never displace an agent's draft.
-    authored=[d for d in drafts if d['producer']!='template']
-    draft=(authored or drafts)[-1]
+    authored=[d for d in drafts if d['producer'] not in ('template', 'caption-template')]
+    prepared=[d for d in drafts if d['state']=='prepared']
+    draft=(authored or prepared or drafts)[-1]
     for field in ('title','tags','outcome','next_step'):
         item[field]=next((d[field] for d in reversed(decisions) if d[field] is not None),draft[field])
     last=decisions[-1] if decisions else None
     state=last['state'] if last else 'waiting'
-    if state=='waiting' and any(d['state']=='prepared' and (not last or d['rev']>last['rev']) for d in drafts):
+    if state=='waiting' and draft['state']=='prepared' and (not last or draft['rev']>last['rev']):
         state='prepared'
     item['state']=state
     item['evidence']=next((d['evidence'] for d in reversed(decisions) if d['evidence']),None) if state=='done' else None
@@ -173,7 +199,9 @@ def add_analysis(db,key,rev,now,producer,state,title,tags,outcome,next_step):
 
 
 def capture(db,url,note='',text=''):
-    url=canonical(url); code=url.split('/')[-2]; note=clean(note,500); text=clean(text,24000)
+    url,code,timestamp=identify(url); note=clean(note,500); text=clean(text,24000)
+    if youtube_intake.is_youtube(url):
+        note=youtube_intake.mark(note,timestamp)
     with db:
         db.execute('BEGIN IMMEDIATE')
         now=time.time(); old=db.execute('SELECT id FROM captures WHERE shortcode=?',(code,)).fetchone()
@@ -250,12 +278,36 @@ def digest_for(db,days,opportunities=False,book=None):
     return summary
 
 
+def video_evidence(db, key, *, provider):
+    from youtube_evidence import gather
+
+    item = view(db, key)
+    video = youtube_intake.parse_url(item['url'])
+    return gather(video['id'], item['timestamp'], context=item['note'], provider=provider)
+
+
+def caption_draft(db, key, provider):
+    result = video_evidence(db, key, provider=provider)
+    if not result['evidence']:
+        return {'status': 'missing', 'reason': result['reason'], 'capture': view(db,key)}
+    sources = rows(db,'sources',key)
+    chapters = result['evidence']['chapters']
+    state,title,tags,outcome,step = template(sources + [
+        {'kind':'caption','body':chapter['text']} for chapter in chapters])
+    if state == 'waiting':
+        return {'status':'needs-context','capture':view(db,key)}
+    return analyze(db,key,title,tags,outcome,step,producer='caption-template')
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--db',default=DEFAULT)
     sub=p.add_subparsers(dest='command',required=True)
     sub.add_parser('add',help='optional stdin JSON: note, text').add_argument('url')
     sub.add_parser('list');sub.add_parser('history').add_argument('id',type=int)
     sub.add_parser('analyze',help='agent draft; stdin JSON: title, tags, outcome, next_step, optional producer').add_argument('id',type=int)
+    captions = sub.add_parser('caption-analysis')
+    captions.add_argument('id',type=int)
+    captions.add_argument('--public-captions',action='store_true',required=True)
     sub.add_parser('resolve',help='owner decision; stdin JSON: state, outcome, evidence if done, optional tags/title/next_step').add_argument('id',type=int)
     for name in ('digest','match'):sub.add_parser(name).add_argument('--days',type=int,default=7)
     a=p.parse_args(); db=open_db(a.db)
@@ -267,6 +319,9 @@ def main():
             if not isinstance(payload,dict):raise ValueError('Expected JSON object')
             if a.command=='add': result=capture(db,a.url,**payload)
             else: result=(analyze if a.command=='analyze' else resolve)(db,a.id,**payload)
+        elif a.command=='caption-analysis':
+            from youtube_evidence import public_captions
+            result = caption_draft(db,a.id,public_captions)
         elif a.command=='list': result=items(db)
         elif a.command=='history': result=events(db,a.id)
         else:

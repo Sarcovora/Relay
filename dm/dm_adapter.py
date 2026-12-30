@@ -8,6 +8,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from inbox import FORBIDDEN, LINK, TRAIL, allowed, is_id, parse_dm
+from youtube_intake import is_youtube
 
 SHARE_PATH = re.compile(r'/share/([A-Za-z0-9_-]{1,80})/?')
 # '/share/reel/' is a truncated link, not a share code.
@@ -40,7 +41,7 @@ def parse(event, owner_id):
     if FORBIDDEN.search(plain) or MENTION.search(plain):
         raise ValueError('Only a plain note is allowed')
     if code: return f'https://www.instagram.com/share/{code}', note
-    if '/reel/' not in url: raise ValueError('Expected a reel or share link')
+    if not is_youtube(url) and '/reel/' not in url: raise ValueError('Expected a reel, share or YouTube link')
     return url, note
 
 

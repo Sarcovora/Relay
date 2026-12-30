@@ -15,7 +15,7 @@ MAX_LEASE = 86_400
 MAX_TIME = 1e12
 MAX_TOKEN_CHARS = 128
 MAX_JOB_ID = 2**63 - 1
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Why a job is waiting. Fixed codes only, so a reason can never carry private text.
 # The database enforces this list too: changing it needs a new schema version.
@@ -25,6 +25,7 @@ REASONS = (
     "lease-expired",
     "link-unavailable",
     "capture-rejected",
+    "missing-captions",
     "no-analysis",
     "analysis-failed",
     "sources-changed",
@@ -33,6 +34,7 @@ REASONS = (
 _MESSAGE_ID = re.compile(r"[0-9]{1,20}")
 _URL = re.compile(
     r"https://www\.instagram\.com/(?:reel|share)/[A-Za-z0-9_-]{1,64}/?"
+    r"|https://www\.youtube\.com/watch\?v=[A-Za-z0-9_-]{11}(?:&t=(?:0|[1-9][0-9]{0,7})s)?"
 )
 _OPEN_LOCK = threading.Lock()
 
@@ -61,14 +63,20 @@ _MIGRATE_V2 = (
 )
 
 
-def _is_v1(conn):
-    """Whether the database holds exactly the v1 jobs table and nothing else."""
+def _is_queue(conn, version):
+    """Accept only the jobs table, including the two v2 reason lists."""
     found = conn.execute(
         "SELECT name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
     ).fetchall()
-    return [(name, sql.split()) for name, sql in found] == [
-        ("jobs", _SCHEMA_V1.split())
-    ]
+    if len(found) != 1 or found[0][0] != 'jobs':
+        return False
+    sql = re.sub(r'\s+,', ',', found[0][1]).split()
+    if version == 1:
+        return sql == _SCHEMA_V1.split()
+    column = _MIGRATE_V2[0].split('ADD COLUMN ')[1]
+    expected = _SCHEMA_V1.rstrip()[:-1].rstrip() + ', ' + column + ')'
+    return sql == expected.split() or (version == 2 and
+        sql == expected.replace("'missing-captions', ", '').split())
 
 
 def _check_match(name, value, pattern):
@@ -142,16 +150,23 @@ class Queue:
     def _initialize(self):
         with self._transaction() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == SCHEMA_VERSION:
+            if version == SCHEMA_VERSION and _is_queue(conn, version):
                 return
             if version == 0 and not conn.execute(
                 "SELECT 1 FROM sqlite_master"
             ).fetchone():
                 conn.execute(_SCHEMA_V1)
-            elif version != 1 or not _is_v1(conn):
+            elif version == 2 and _is_queue(conn, version):
+                # Replace the CHECK atomically; retain leases and sqlite_sequence.
+                conn.execute('ALTER TABLE jobs RENAME COLUMN reason TO old_reason')
+                conn.execute(_MIGRATE_V2[0])
+                conn.execute('UPDATE jobs SET reason=old_reason')
+                conn.execute('ALTER TABLE jobs DROP COLUMN old_reason')
+            elif version != 1 or not _is_queue(conn, version):
                 raise ValueError("not a compatible queue database")
-            for statement in _MIGRATE_V2:
-                conn.execute(statement)
+            if version != 2:
+                for statement in _MIGRATE_V2:
+                    conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @contextmanager

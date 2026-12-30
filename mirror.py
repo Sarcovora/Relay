@@ -1,5 +1,6 @@
 import os, hashlib, tempfile, sqlite3, re, sys
 from pathlib import Path
+from youtube_intake import is_youtube, parse_url
 HOME=Path.home()
 def stamp(text):
     return '<!-- Relay auto '+hashlib.sha256(text.encode()).hexdigest()+' -->\n'+text
@@ -35,11 +36,15 @@ def render(rows,cards,matches,digest):
         pages[path+'.md']='# '+title+'\n\n'+nav+'\n\n'+'\n\n'.join(parts)+'\n\n---\n*Local mirror · Add your own writing in Notes, Ideas or Experiments.*'
     for r in rows:
         n=r['id']; state=plain(r['state']); title=plain(r['title']); url=r['url']
-        if not re.fullmatch(r'https://(?:www\.)?instagram\.com/(?:reel|p)/[\w-]+/?',url): raise ValueError('invalid permalink')
+        original='Original Reel'
+        if is_youtube(url):
+            original='Original video'; url=parse_url(url)['url']
+            if r.get('timestamp') is not None: url+=f"&t={int(r['timestamp'])}s"
+        elif not re.fullmatch(r'https://(?:www\.)?instagram\.com/(?:reel|p)/[\w-]+/?',url): raise ValueError('invalid permalink')
         link=refs[n]; library.append('- '+link+' · '+state)
         if state=='waiting': waiting.append('- '+link+' — '+plain(r['note'] or r['content'] or 'Screenshot or a short description needed.'))
         for tag in r['tags']: topics.setdefault(plain(tag),[]).append(link)
-        parts=[f'**{state}** · [Original Reel]({url})', ' · '.join(plain(x) for x in r['tags'])]
+        parts=[f'**{state}** · [{original}]({url})', ' · '.join(plain(x) for x in r['tags'])]
         if r.get('new_context'):parts.append('**New context awaiting review.**')
         for k,label in [('note','Your note'),('content','Source context'),('outcome','Takeaway'),('next_step','Next step')]:
             if r[k]:parts.append('## '+label+'\n'+plain(r[k]))

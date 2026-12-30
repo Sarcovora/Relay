@@ -10,6 +10,8 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+import youtube_intake
+
 DEFAULT = Path.home() / '.hermes/relay-dm-pilot/relay.sqlite3'
 APP_ID = 0x524C4159  # 'RLAY', stored in the SQLite header
 VERSION = 3
@@ -125,13 +127,14 @@ def upgrade(path):
 
 def open_db(path):
     path = Path(path).expanduser()
-    check_file(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-    finally:
-        os.close(fd)
+    if str(path) != ':memory:':
+        check_file(path)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     db = sqlite3.connect(path, timeout=8)
     try:
         db.row_factory = sqlite3.Row
@@ -149,13 +152,31 @@ def open_db(path):
     return db
 
 
+def identify(url):
+    """(canonical URL, deduplication key, timestamp or None). The key is stored as the shortcode."""
+    if youtube_intake.is_youtube(url):
+        link=youtube_intake.parse_url(url)
+        return link['url'],link['key'],link['timestamp']  # Its ':' cannot occur in an Instagram shortcode.
+    url=instagram(url)
+    return url,url.split('/')[-2],None
+
+
 def canonical(url):
+    return identify(url)[0]
+
+
+def with_timestamp(url):
+    """The canonical URL, still carrying the timestamp of a YouTube link. capture accepts it."""
+    return youtube_intake.parse_url(url)['timestamp_url'] if youtube_intake.is_youtube(url) else instagram(url)
+
+
+def instagram(url):
     if not isinstance(url,str) or len(url)>4096 or any(ord(c)<33 for c in url):
-        raise ValueError('Expected a single Instagram permalink')
+        raise ValueError('Expected a single Instagram permalink or YouTube link')
     u = urlsplit(url)
     m = re.fullmatch(r'/(?:reels?|p)/([A-Za-z0-9_-]{1,80})/?', u.path)
     if u.scheme!='https' or u.netloc.lower() not in ('instagram.com','www.instagram.com','m.instagram.com') or not m:
-        raise ValueError('Use a direct HTTPS Instagram reel or post permalink')
+        raise ValueError('Use a direct HTTPS Instagram reel or post permalink, or a YouTube video link')
     return 'https://www.instagram.com/' + ('p/' if u.path.startswith('/p/') else 'reel/') + m[1] + '/'
 
 
@@ -198,6 +219,8 @@ def view(db,key):
     item=dict(item); sources=ordered_sources(db,key); drafts,decisions=(rows(db,t,key) for t in ('analyses','decisions'))
     for field,kind in (('note','note'),('content','text')):
         item[field]=next((s['body'] for s in reversed(sources) if s['kind']==kind),'')
+    if youtube_intake.is_youtube(item['url']):
+        item.update(youtube_intake.recall([s['body'] for s in sources if s['kind']=='note']))
     # Keyword templates never displace an agent's draft.
     authored=[d for d in drafts if d['producer']!='template']
     draft=(authored or drafts)[-1]
@@ -256,7 +279,9 @@ def capture(db,url,note='',text='',*,message_id=None,arrival=None):
     queue (its job id): a note captured late is kept, but does not displace a newer one.
     Without arrival, a note follows everything captured so far. Message IDs never order notes.
     """
-    url=canonical(url); code=url.split('/')[-2]; note=clean(note,500); text=clean(text,24000)
+    url,code,timestamp=identify(url); note=clean(note,500); text=clean(text,24000)
+    if youtube_intake.is_youtube(url):
+        note=youtube_intake.mark(note,timestamp)
     if message_id is not None and not (isinstance(message_id,str) and re.fullmatch('[0-9]{1,20}',message_id)):
         raise ValueError('Use a numeric message ID string')
     if arrival is not None and (message_id is None or type(arrival) is not int or not 1<=arrival<=MAX_ARRIVAL):

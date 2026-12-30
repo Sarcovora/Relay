@@ -13,6 +13,7 @@ import time
 import bridge
 import relay
 from relay_queue import Queue
+from youtube_intake import is_youtube
 
 
 def adapter(script, timeout):
@@ -25,7 +26,7 @@ def adapter(script, timeout):
 
     def invoke(request):
         result = subprocess.run([sys.executable, '-I', '-B', str(path)],
-                                input=json.dumps(request).encode(), stdout=subprocess.PIPE,
+                                env={}, input=json.dumps(request).encode(), stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=timeout, check=True,
                                 start_new_session=True)
         return json.loads(result.stdout)
@@ -35,6 +36,8 @@ def adapter(script, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
+    parser.add_argument('--public-captions', action='store_true',
+                        help='Fetch public YouTube captions. Analyzer returns one allowed topic as JSON.')
     parser.add_argument('--analyzer', type=Path)
     parser.add_argument('--resolver', type=Path)
     mode = parser.add_mutually_exclusive_group()
@@ -60,6 +63,8 @@ def main():
                     raise ValueError('invalid share')
                 if not isinstance(share['note'], str) or len(share['note']) > 500:
                     raise ValueError('invalid note')
+                if is_youtube(share['url']):
+                    share['url'] = relay.with_timestamp(share['url'])
                 job = queue.enqueue(**share, now=time.time())
                 print(f'Queued #{job}')
             elif args.waiting:
@@ -75,6 +80,9 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    provider = None
+    if args.public_captions:
+        provider = bridge.caption_module().public_captions
     analyze = adapter(args.analyzer, args.timeout)
     resolve = adapter(args.resolver, args.timeout)
     # Lock the directory, not a SQLite descriptor: closing one can release database locks.
@@ -83,7 +91,7 @@ def main():
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with closing(Queue(root / 'queue.sqlite3')) as queue, closing(relay.open_db(root / 'relay.sqlite3')) as db:
             while not stopping:
-                result = bridge.process_one(queue, db, resolver=resolve, analyzer=analyze)
+                result = bridge.process_one(queue, db, resolver=resolve, analyzer=analyze, caption_provider=provider)
                 if result is None:
                     if args.drain:
                         break

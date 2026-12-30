@@ -235,7 +235,7 @@ class Migration(Base):
         before = self.raw(self.COLUMNS)
         queue = self.open()
         self.assertEqual(self.raw(self.COLUMNS), before)
-        self.assertEqual(self.raw('PRAGMA user_version'), [(2,)])
+        self.assertEqual(self.raw('PRAGMA user_version'), [(3,)])
         self.assertEqual(self.raw('PRAGMA integrity_check'), [('ok',)])
         self.assertEqual(queue.list_waiting(), [
             {'id': 5, 'reason': 'unspecified', 'attempt': 3, 'created_at': 5}])
@@ -243,6 +243,25 @@ class Migration(Base):
         self.assertTrue(queue.requeue(5, 20))
         self.assertEqual(queue.get(5)['note'], 'n' * 4000)
         self.assertEqual(self.add(queue, 10), 10)  # Deleted ids are still never reused.
+
+    def test_v2_can_park_missing_captions_without_losing_jobs(self):
+        self.build()
+        self.fill()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("ALTER TABLE jobs ADD COLUMN reason TEXT CHECK (reason IN "
+                       "('unspecified', 'attempts-exhausted', 'lease-expired', 'link-unavailable', "
+                       "'capture-rejected', 'no-analysis', 'analysis-failed', 'sources-changed'))")
+            db.execute("UPDATE jobs SET reason='no-analysis' WHERE id=5")
+            db.execute('PRAGMA user_version=2')
+            db.commit()
+        before = self.raw('SELECT * FROM jobs ORDER BY id')
+        queue = self.open()
+        self.assertEqual(self.raw('SELECT * FROM jobs ORDER BY id'), before)
+        job = queue.claim(10)
+        self.assertTrue(queue.finish(job['id'], job['token'], 'waiting', 11, 'missing-captions'))
+        self.assertEqual(self.raw('SELECT reason FROM jobs WHERE id=1'), [('missing-captions',)])
+        self.assertEqual(self.add(queue, 10), 10)
+        self.assertEqual(self.open().get(1)['status'], 'waiting')
 
     def test_migration_is_not_repeated(self):
         self.build()

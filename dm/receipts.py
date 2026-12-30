@@ -9,8 +9,8 @@ from inbox import allowed, is_id
 MAX_RECEIPT = 512  # Upper bound on json.dumps(receipt), checked by the tests.
 MAX_JOB = 2**63 - 1  # Largest SQLite row id.
 # inbox.py's 500 includes its joining space and the space beside the link, so 498 always fits.
-HELP = ('Not queued. Send one Instagram reel or share link with an optional plain note of up to '
-        '498 characters, including spaces: no other links or mentions.')
+HELP = ('Not queued. Send one Instagram reel or share link, or one YouTube video link, with an optional '
+        'plain note of up to 498 characters, including spaces: no other links or mentions.')
 
 
 def intake(event, owner_id, channel_id, queue, now):

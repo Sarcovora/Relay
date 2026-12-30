@@ -1,6 +1,6 @@
 """Offline Discord-DM parser. The adapter must set channel_type from verified channel metadata."""
 import re
-from relay import canonical, clean
+from relay import clean, with_timestamp
 
 ID = re.compile(r'[0-9]{1,20}')
 LINK = re.compile(r'<?(https://[^\s<>]+)>?', re.I)
@@ -33,10 +33,10 @@ def parse_dm(event, owner_id):
     if not isinstance(content, str) or len(content) > 2000:
         raise ValueError('Invalid or oversized content')
     link = LINK.search(content)
-    if not link: raise ValueError('Expected one Instagram permalink')
+    if not link: raise ValueError('Expected one Instagram permalink or YouTube link')
     url = link[1].rstrip(TRAIL)
     before, after = content[:link.start()].rstrip(' ([{"\''), content[link.end():].lstrip(TRAIL)
     note = clean(before + ' ' + after, 500)
     if '://' in url[8:] or FORBIDDEN.search(note):
-        raise ValueError('Only one Instagram link and a plain note are allowed')
-    return {'url': canonical(url), 'note': note}
+        raise ValueError('Only one supported link and a plain note are allowed')
+    return {'url': with_timestamp(url), 'note': note}
