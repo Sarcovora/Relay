@@ -1,0 +1,26 @@
+__pycache__/
+*.pyc
+*.db*
+*.sqlite*
+.env*
+.DS_Store
+.private/
+.venv/
+.obsidian/
+.hermes/
+*.log
+*.jsonl
+*.pem
+*.key
+*.wav
+*.mp4
+*.webm
+*.mov
+*.png
+*.jpg
+*.jpeg
+captures/
+Personal Playbook/
+/docs/HANDOFF.md
+/docs/EVIDENCE.md
+/docs/superpowers/
