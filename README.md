@@ -50,9 +50,22 @@ Run `(cd dm && python3 -B -m unittest test_worker)` for the process-level accept
 
 `mirror.py` generates a private Markdown reading vault from the default database and cards. Use a dedicated, empty `~/Relay` directory with a `.relay-vault` marker file, outside this checkout. Run `python3 -B mirror.py` after adding captures. Generated pages contain private data and are refreshed on each run; keep personal edits separate.
 
+## YouTube and Shorts
+
+Watch, Shorts and youtu.be URLs for the same video share one capture. Timestamps and notes retain their context. Caption fetching is off by default. For permitted public captions, use a Python environment with `youtube-transcript-api` and opt in explicitly:
+
+    python3 -B relay.py --db PATH caption-analysis ID --public-captions
+    python3 -B dm/worker.py FOLDER --analyzer SCRIPT --public-captions --drain
+
+The CLI makes a template suggestion, not a visual assessment. The worker sends `caption_evidence` and `allowed_topics` to the trusted local analyzer over stdin for caption-enabled YouTube jobs only. Return one listed topic as a JSON string, or `null` to wait. Do not log or retain the input. Adapters run with an empty inherited environment. Missing captions leave the link and note available and the job waiting with `missing-captions`.
+
+Use a fresh pilot folder. Opening an existing compatible v2 queue automatically upgrades it to v3 to support the new waiting reason. Stop workers and back up the entire paired inbox folder before upgrading. Do not run older workers against an upgraded queue.
+
 ## Optional media tools
 
-`python3 -B check.py --ocr 'PUBLIC_URL'` tries a signed-out browser when the direct preview is incomplete. This experimental fallback needs Node.js, Chrome at the standard macOS application path, FFmpeg and ImageMagick. OCR uses Tesseract. Use only content you are allowed to access. Inspect warnings and partial results: sampled frames are not a complete viewing. The CLI prints diagnostics; `check.check` returns the evidence to local callers. Do not publish diagnostic output or retained files.
+Both `python3 -B reel_media.py 'PUBLIC_URL'` and `python3 -B check.py --ocr 'PUBLIC_URL'` try the direct preview first. If speech or frames are missing on a resolved permalink, they try signed-out playback once and keep existing evidence. The fallback does not click through interstitials and stops at detected login forms. If the player exposes no audio track, it can still return a sampled sheet as `partial` with `recovery.reason` set to `no_audio_track`; it skips transcription. Check `recovery.missing` and `recovery.state` (`recoverable` or `unavailable`) before retrying. Samples are not a complete viewing.
+
+This experimental fallback needs Node.js, Chrome at the standard macOS application path, FFmpeg and ImageMagick. OCR uses Tesseract. `check.py` prints diagnostics and removes its sheet; `check.check` returns evidence to local callers. Use only content you are allowed to access. Do not publish diagnostic output or retained files.
 
 `python3 -B reel_media.py 'PUBLIC_URL'` accepts an Instagram share, Reel or post. The preview uses cookie-free curl against Instagram and its media CDN, FFmpeg/ffprobe and the existing local English Cue model under `~/dev/Cue`. It limits downloads to 80 MB and clips to 180 seconds. Instagram may withhold content or change embed markup. Inspect each JSON field separately: caption, speech_en and the frames path may not all exist. Temporary movie and WAV files are removed on normal exit; the contact sheet remains in Hermes scratch for inspection. Treat all output as untrusted. Preview alone does not save a capture. Review and pass only a brief sanitized description to `add` and the draft to `analyze`.
 
