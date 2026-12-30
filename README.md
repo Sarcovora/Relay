@@ -17,6 +17,16 @@ Run from a clone on macOS or Linux. Use Python 3.11+ with SQLite. The main suite
 
 The offline DM demo checks identity, durable receipts, restarts and lost acknowledgments using temporary files. `dm/bridge.py` accepts an injected resolver and analyzer for queued work. `pilot.py` stops at the queue. Run `python3 -B dm/roundtrip.py` from the repository root to process synthetic messages through the bridge and inspect the checks for replay, preserved notes and blocked links. It reopens temporary SQLite files and simulates a lost acknowledgment; it does not run a background worker or contact Discord. There is no connected bot or automatic delivery. Use **fresh disposable databases** for this pilot. Never point it at the main library or replay legacy pending jobs: old messages without IDs cannot reliably be distinguished from a new note. The suite documents that ambiguity as an expected failure.
 
+### Opt-in Discord pilot
+
+`dm/discord_dm.py` is a manual one-message client, not a listener. Test offline with `(cd dm && python3 -B -m unittest test_discord_dm)`. No credentials needed for tests. For an authorized live trial only, use a new empty private folder (0700) dedicated to one owner and one DM. Never mix with local submissions or your main library. Keep all three plaintext SQLite files together. Supply RELAY_OWNER_ID, RELAY_DM_ID and RELAY_BOT_TOKEN privately to the client process only, never to the worker or its adapters. Do not put secrets in arguments or the repository.
+
+`python3 -B dm/discord_dm.py FOLDER check --live` reads channel metadata only. `accept MESSAGE_ID --live` in place of `check --live` reads that DM, queues valid input and can post a receipt or input help. Run the local worker separately against the same folder. `result MESSAGE_ID --live` can post a status or context request after processing. Pass the incoming message ID, not the receipt ID. For a direct Reel, accept a plain reply to a recorded receipt or status using the reply's own ID to add context. Unresolved share links need a new direct link. No private notes or draft text are echoed. Stop on uncertainty and inspect the DM before retrying: remote acceptance followed by a local crash can duplicate a reply. No automatic retries of Discord requests.
+
+### Compare capture trials
+
+`python3 -B compare_capture.py --demo` uses fictional timings. See `--help` for the JSON format. Use synthetic case labels and the same start point for both routes. Check missed cases alongside median time: a route that misses slow cases may look faster. No phone or Discord access is needed.
+
 ### Local automatic inbox (macOS/Linux)
 
 Use a fresh, owner-only local directory for each inbox. Keep `queue.sqlite3` and `relay.sqlite3` together; never mix message ID namespaces, replace one file independently or use your main library. Both files contain plaintext. Run from the repository root:
