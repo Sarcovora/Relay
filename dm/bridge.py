@@ -1,0 +1,82 @@
+"""Move queued shares into Relay. Offline: only injected callables may reach outside.
+
+Notes, links and analyzer output are data. Nothing here opens, fetches or executes them.
+"""
+import json
+import time
+
+import relay
+
+PRODUCER = 'bridge'
+DRAFT_FIELDS = {'title', 'tags', 'outcome', 'next_step'}
+
+
+def process_one(queue, db, *, resolver=None, analyzer=None, clock=time.time, lease=300):
+    """Process the oldest available job; return None if there is none.
+
+    resolver(share_url) returns an Instagram permalink. analyzer({'url', 'sources'}) returns
+    a dict of DRAFT_FIELDS, or None to decline. Either may raise; the job is then retried.
+    Notes in sources are in the order their jobs were enqueued: the last one is current.
+    The lease must outlast both calls. clock must be the one used to enqueue.
+
+    The result's status is what the queue stored: 'prepared' only when an authored draft
+    covers every source in Relay, else 'retry' or 'waiting' (which the queue never reclaims
+    unless it is explicitly requeued). The queue keeps the reason a job is waiting.
+    'stale' means the lease ran out and nothing was acknowledged. Storage errors propagate,
+    leaving the job leased until it expires.
+    """
+    started = clock()
+    job = queue.claim(started, lease)
+    if job is None: return None
+    key = None
+
+    def finish(status, reason):
+        acknowledged = queue.finish(job['id'], job['token'], status, clock(),
+                                    None if status == 'prepared' else reason)
+        # The queue turns the last permitted retry into 'waiting', so report what it stored.
+        return {'job_id': job['id'], 'capture': key, 'reason': reason,
+                'status': queue.get(job['id'])['status'] if acknowledged else 'stale'}
+
+    url = permalink(job['url'], resolver)
+    if url is None: return finish('retry', 'link-unavailable')
+    # The resolver may have been slow, and another worker may own the job by now.
+    if clock() >= started + lease: return finish('retry', 'lease-expired')
+    try: key = relay.capture(db, url, note=job['note'], message_id=job['message_id'], arrival=job['id'])['id']
+    except ValueError: return finish('waiting', 'capture-rejected')
+
+    # relay.analyze always appends, so a replay must notice a draft that was already recorded.
+    sources = relay.ordered_sources(db, key)
+    if covered(db, key, sources): return finish('prepared', 'analyzed')
+    if analyzer is None: return finish('waiting', 'no-analysis')
+    try:
+        draft = analyzer({'url': url, 'sources': [{'kind': s['kind'], 'body': s['body']} for s in sources]})
+    except Exception: return finish('retry', 'analysis-failed')
+    if draft is None: return finish('waiting', 'no-analysis')
+    if not isinstance(draft, dict) or set(draft) != DRAFT_FIELDS: return finish('retry', 'analysis-failed')
+
+    # The analyzer may have been slow. Relay credits a draft with every source present when it
+    # is written, so a draft made from an older set must not be recorded.
+    if clock() >= started + lease: return finish('retry', 'lease-expired')
+    current = relay.ordered_sources(db, key)
+    if covered(db, key, current): return finish('prepared', 'analyzed')
+    if current != sources: return finish('retry', 'sources-changed')
+    try: relay.analyze(db, key, producer=PRODUCER, expected_sources=[s['id'] for s in sources], **draft)
+    except relay.SourcesChanged: return finish('retry', 'sources-changed')
+    except ValueError: return finish('retry', 'analysis-failed')
+    return finish('prepared', 'analyzed')
+
+
+def permalink(url, resolver):
+    """Return a verified canonical permalink, or None if there is not one yet."""
+    try: return relay.canonical(url)
+    except ValueError: pass
+    if resolver is None: return None
+    try: return relay.canonical(resolver(url))
+    except Exception: return None
+
+
+def covered(db, key, sources):
+    """Whether one authored draft already accounts for all these sources."""
+    wanted = {s['id'] for s in sources}
+    return any(wanted <= set(json.loads(ids)) for (ids,) in db.execute(
+        "SELECT sources FROM analyses WHERE capture=? AND state='prepared' AND producer!='template'", (key,)))
