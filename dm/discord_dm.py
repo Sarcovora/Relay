@@ -11,7 +11,7 @@ from contextlib import closing
 from inbox import is_id, allowed, LINK
 from outbound import send_text
 from pilot import Pilot, private_dm
-from relay_queue import Queue
+from relay_queue import Queue, require_dm_folder
 
 
 class Session:
@@ -26,8 +26,12 @@ class Session:
         path = folder / 'delivery.sqlite3'
         if path.is_symlink():
             raise ValueError('delivery file')
-        self.db = sqlite3.connect(path)
+        require_dm_folder(folder)  # Queue can create, chmod or migrate its file.
+        self.queue = Queue(folder / 'queue.sqlite3')
+        self.db = None
         try:
+            self.queue.require_unbound()
+            self.db = sqlite3.connect(path)
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
                 self.db.execute('CREATE TABLE IF NOT EXISTS binding(id INTEGER PRIMARY KEY, owner TEXT, channel TEXT)')
@@ -35,9 +39,9 @@ class Session:
                 if self.db.execute('SELECT owner,channel FROM binding WHERE id=1').fetchone() != (owner, channel):
                     raise ValueError('wrong inbox')
                 self.db.execute('CREATE TABLE IF NOT EXISTS sent(source TEXT, stage TEXT, remote TEXT UNIQUE, PRIMARY KEY(source,stage))')
-            self.queue = Queue(folder / 'queue.sqlite3')
-        except Exception:
-            self.db.close()
+        except BaseException:
+            self.queue.close()
+            if self.db is not None: self.db.close()
             raise
 
     def close(self):
@@ -45,6 +49,7 @@ class Session:
         self.db.close()
 
     def channel(self, channel_id):
+        self.queue.require_unbound()
         if channel_id != self.destination:
             raise ValueError('destination')
         meta = self.api('GET', self.base)
@@ -58,6 +63,7 @@ class Session:
     def _post(self, channel_id, payload, stage):
         source = payload['message_reference']['message_id']
         self.channel(channel_id)
+        self.queue.require_unbound()
         response = self.api('POST', self.base + '/messages',
                             dict(payload, nonce=stage + source, enforce_nonce=True))
         if response.get('channel_id') != channel_id or not is_id(response.get('id')):
@@ -104,6 +110,7 @@ class Session:
         return dict(event, type=0, content=url + ' ' + note)
 
     def result(self, source):
+        self.queue.require_unbound()
         if not is_id(source):
             raise ValueError('message')
         with self.db:

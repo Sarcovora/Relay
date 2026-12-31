@@ -271,7 +271,12 @@ def add_analysis(db,key,rev,now,producer,state,title,tags,outcome,next_step):
       json.dumps([s['id'] for s in rows(db,'sources',key)])))
 
 
-def capture(db,url,note='',text='',*,message_id=None,arrival=None):
+PILOT_RECEIPTS = '''CREATE TABLE pilot_receipts(job INTEGER PRIMARY KEY,
+        message TEXT NOT NULL UNIQUE REFERENCES messages(message_id),
+        original TEXT NOT NULL, resolved TEXT NOT NULL, note TEXT NOT NULL)'''
+
+
+def capture(db,url,note='',text='',*,message_id=None,arrival=None,queued=None):
     """Record supplied context. Without message_id, a source seen before is ignored.
 
     With one, a note is ignored only if it repeats a note next to it in order, and a message
@@ -279,6 +284,7 @@ def capture(db,url,note='',text='',*,message_id=None,arrival=None):
     queue (its job id): a note captured late is kept, but does not displace a newer one.
     Without arrival, a note follows everything captured so far. Message IDs never order notes.
     """
+    original_note = note
     url,code,timestamp=identify(url); note=clean(note,500); text=clean(text,24000)
     if youtube_intake.is_youtube(url):
         note=youtube_intake.mark(note,timestamp)
@@ -288,6 +294,11 @@ def capture(db,url,note='',text='',*,message_id=None,arrival=None):
         raise ValueError('Use a positive integer arrival, with a message ID')
     with db:
         db.execute('BEGIN IMMEDIATE')
+        if queued is not None:
+            import relay_queue
+            pilot, original = queued
+            if not pilot or relay_queue.identity(db) != pilot or arrival is None:
+                raise ValueError('wrong pilot')
         if message_id is not None:
             seen=db.execute('''SELECT c.id,c.shortcode FROM messages m JOIN captures c ON c.id=m.capture
               WHERE m.message_id=?''',(message_id,)).fetchone()
@@ -309,6 +320,9 @@ def capture(db,url,note='',text='',*,message_id=None,arrival=None):
             known=[]
         if message_id is not None:
             db.execute('INSERT INTO messages(message_id,capture,at) VALUES(?,?,?)',(message_id,key,now))
+            if queued is not None:
+                db.execute('INSERT INTO pilot_receipts VALUES(?,?,?,?,?)',
+                           (arrival, message_id, original, code, original_note))
         new=[s for s in (('note',note),('text',text)) if s[1] and s not in known]
         if new or not old:
             closed=bool(old) and view(db,key)['state'] in ('done','dismissed')

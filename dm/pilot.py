@@ -66,6 +66,7 @@ class Pilot:
         # The event may not contradict the verified type, and never supplies it.
         claimed = event.get('channel_type', DM)
         if type(claimed) is not int or claimed != DM: return 'ignored'
+        if isinstance(self.queue, Queue): guarded('storage', self.queue.require_unbound)
         channel = guarded('channel', self.transport.channel, self.channel_id)
         if not private_dm(channel, self.owner_id, self.channel_id): return 'ignored'
 
@@ -75,6 +76,7 @@ class Pilot:
         receipt = guarded('storage', receipts.intake, trusted, self.owner_id, self.channel_id,
                           self.queue, self.clock())
         if receipt is None: return 'ignored'
+        if isinstance(self.queue, Queue): guarded('storage', self.queue.require_unbound)
         try: receipts.send_receipt(receipt, self._deliver)
         except Exception: return 'unacknowledged'
         return receipt['status']
@@ -84,6 +86,7 @@ class Pilot:
 
     def run(self):
         """Handle events until the source ends; return counts only. PilotError stops the loop."""
+        if isinstance(self.queue, Queue): guarded('storage', self.queue.require_unbound)
         counts = dict.fromkeys(OUTCOMES, 0)
         source, end = guarded('events', lambda: iter(self.transport.events())), object()
         while (event := guarded('events', next, source, end)) is not end:

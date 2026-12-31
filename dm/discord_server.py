@@ -2,7 +2,8 @@
 
 Reads one channel over REST and accepts messages from its owner only. The first pass records
 where the channel currently ends; only later messages are read. Run worker.py separately,
-without the RELAY_ variables: it needs no Discord access.
+without the RELAY_ variables: it needs no Discord access. The separate weekly action
+sends the last completed UTC week only to RELAY_WEEKLY_CHANNEL_ID (#weekly).
 """
 import argparse
 from collections import Counter
@@ -15,6 +16,7 @@ from pathlib import Path
 import re
 import signal
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -22,6 +24,9 @@ import time
 from inbox import LINK, is_id
 from outbound import send_text
 import receipts
+import pilot_store
+import relay
+import relay_queue
 from relay_queue import Queue
 
 TEXT_CHANNEL = 0
@@ -93,12 +98,23 @@ class Session:
             path = folder / 'server.sqlite3'
             os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
             self.db = sqlite3.connect(path)
+            fresh = not self.db.execute('SELECT 1 FROM sqlite_master').fetchone()
+            self.queue = Queue(folder / 'queue.sqlite3')
+            library = folder / 'relay.sqlite3'
+            if fresh:
+                with closing(relay.open_db(library)):
+                    pass
+                self.db.execute('ATTACH DATABASE ? AS inbox', (str(folder / 'queue.sqlite3'),))
+                self.db.execute('ATTACH DATABASE ? AS library', (str(library),))
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
+                if fresh:
+                    pilot_store.enroll(self.db)
                 self.db.execute('''CREATE TABLE IF NOT EXISTS binding(id INTEGER PRIMARY KEY,
                     owner TEXT, guild TEXT, channel TEXT, bot TEXT)''')
-                self.db.execute('INSERT OR IGNORE INTO binding VALUES(1,?,?,?,?)', ids)
-                if self.db.execute('SELECT owner,guild,channel,bot FROM binding').fetchone() != ids:
+                if fresh:
+                    self.db.execute('INSERT INTO binding VALUES(1,?,?,?,?)', ids)
+                if self.db.execute('SELECT * FROM binding').fetchall() != [(1, *ids)]:
                     raise ValueError('wrong inbox')
                 self.db.execute('CREATE TABLE IF NOT EXISTS cursor(id INTEGER PRIMARY KEY, message TEXT NOT NULL)')
                 # stage: 'ack' or 'help' answers a message; 'wait' and 'ready' report its job.
@@ -106,7 +122,17 @@ class Session:
                     remote TEXT NOT NULL UNIQUE, PRIMARY KEY(source,stage))''')
                 self.db.execute('''CREATE TABLE IF NOT EXISTS pending(source TEXT, stage TEXT,
                     content TEXT NOT NULL, PRIMARY KEY(source,stage))''')
-            self.queue = Queue(folder / 'queue.sqlite3')
+            if fresh:
+                self.db.execute('DETACH DATABASE inbox')
+                self.db.execute('DETACH DATABASE library')
+            pilot = relay_queue.identity(self.db)
+            with self.queue.reader() as queue:
+                if pilot != relay_queue.identity(queue):
+                    raise ValueError('wrong queue')
+                if pilot or library.exists():
+                    with closing(sqlite3.connect(library.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+                        pilot_store.check_pair(queue, db, pilot)
+            self.queue.bind_server_intake(pilot)
         except BaseException:
             self.close()
             raise
@@ -337,10 +363,50 @@ def settings():
     return credential, ids
 
 
+def deliver_weekly(folder, api, owner, guild, channel, bot):
+    """One completed UTC week, using an initialized server pilot, never the inbox route."""
+    from weekly_server import Weekly
+
+    destination = os.environ.get('RELAY_WEEKLY_CHANNEL_ID')
+    if not is_id(destination) or destination == channel or owner == bot:
+        raise ValueError('weekly configuration')
+    folder = folder.absolute()
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError('private pilot required')
+    for name in ('server.sqlite3', 'queue.sqlite3', 'relay.sqlite3', 'weekly.sqlite3'):
+        for suffix in ('', '-journal', '-wal', '-shm'):
+            try:
+                info = (folder / (name + suffix)).lstat()
+            except FileNotFoundError:
+                if suffix or name == 'weekly.sqlite3': continue
+                raise
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077 or not suffix and not info.st_size):
+                raise ValueError('private store required')
+    # Do not open Session: it could initialize a new binding in an unrelated folder.
+    def readonly(name):
+        return closing(sqlite3.connect((folder / name).as_uri() + '?mode=ro', uri=True))
+
+    if (folder / 'weekly.sqlite3').exists():
+        with readonly('weekly.sqlite3') as db:
+            db.execute('SELECT week,body,done FROM weeks LIMIT 0')
+            db.execute('SELECT week,part,remote FROM parts LIMIT 0')
+            binding = db.execute('SELECT id,owner,guild,channel,bot FROM binding').fetchall()
+            if binding != [(1, owner, guild, destination, bot)]: raise ValueError('wrong weekly ledger')
+    with closing(Weekly(folder, owner, guild, destination, api, bot=bot, inbox=channel)) as weekly:
+        result = weekly.run(time.time())
+    if result == 'uncertain':
+        print('Weekly delivery uncertain. Inspect #weekly before recovery.', file=sys.stderr)
+        return 1
+    if result == 'sent': print(result)
+    return 0
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('folder', type=Path)
-    parser.add_argument('action', choices=['check', 'once', 'run', 'reconcile'])
+    parser.add_argument('action', choices=['check', 'once', 'run', 'reconcile', 'weekly'])
     parser.add_argument('--delivery', nargs=3, metavar=('SOURCE', 'STAGE', 'REMOTE'))
     parser.add_argument('--live', action='store_true', required=True, help='allow contact with Discord')
     parser.add_argument('--interval', type=int, default=10, help='seconds between cycles (2-3600)')
@@ -354,6 +420,8 @@ def main(argv=None):
     def api(method, path, payload=None):
         return request(method, path, payload, credential=credential)
 
+    if args.action == 'weekly':
+        return deliver_weekly(args.folder, api, **ids)
     if args.action == 'check':
         verify(api, ids['guild'], ids['channel'], ids['bot'], ids['owner'])
         print('Bot and server text channel verified')
@@ -373,11 +441,10 @@ def main(argv=None):
 
 def cli(argv=None):
     try:
-        main(argv)
+        return main(argv) or 0
     except Exception:  # Its text may hold private data.
-        print('Server intake stopped. Check configuration, delivery and service availability.', file=sys.stderr)
+        print('Discord operation stopped. Check configuration, delivery and service availability.', file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == '__main__':

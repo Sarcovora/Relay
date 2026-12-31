@@ -10,6 +10,7 @@ import receipts
 OWNER, CHANNEL, MESSAGE = '1001', '2002', '3003'
 URL = 'https://www.instagram.com/reel/SYNTHETIC1/'
 NOW = 1000.0
+MAX_DISCORD_ID = '18446744073709551615'
 
 
 def event(**changes):
@@ -52,17 +53,26 @@ class Queued(unittest.TestCase):
         self.assertEqual(value, before)
 
     def test_largest_receipt_is_bounded(self):
-        got = intake(event(id='9' * 20), FakeQueue(2**63 - 1))
+        got = intake(event(id=MAX_DISCORD_ID), FakeQueue(2**63 - 1))
         self.assertEqual(got['status'], 'queued')
+        self.assertEqual(got['message_id'], MAX_DISCORD_ID)
         self.assertLessEqual(len(json.dumps(got)), receipts.MAX_RECEIPT)
+
+    def test_overflow_id_never_queued_or_answered(self):
+        for invalid in ('18446744073709551616', '9' * 20):
+            for content in (URL, None):
+                with self.subTest(invalid=invalid, content=content):
+                    queue = FakeQueue()
+                    self.assertIsNone(intake(event(id=invalid, content=content), queue))
+                    self.assertEqual(queue.calls, [])
 
 
 class Rejected(unittest.TestCase):
     def assert_rejected(self, content):
         queue = FakeQueue()
-        got = intake(event(id='9' * 20, content=content), queue)
+        got = intake(event(id=MAX_DISCORD_ID, content=content), queue)
         # Exact equality with constants also proves that no input is echoed.
-        self.assertEqual(got, {'status': 'rejected', 'message_id': '9' * 20, 'job_id': None,
+        self.assertEqual(got, {'status': 'rejected', 'message_id': MAX_DISCORD_ID, 'job_id': None,
                                'code': 'invalid_input', 'help': receipts.HELP})
         self.assertLessEqual(len(json.dumps(got)), receipts.MAX_RECEIPT)
         self.assertEqual(queue.calls, [])

@@ -1,11 +1,15 @@
 """Synthetic temporary databases and a scripted Discord. No sockets."""
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+import bridge
+import discord_server
 import relay
 import weekly_server
 from weekly_server import TargetError, Weekly
@@ -61,10 +65,20 @@ class Base(unittest.TestCase):
         self.folder = Path(tmp.name)
         self.db = relay.open_db(self.folder / 'relay.sqlite3'); self.addCleanup(self.db.close)
         self.discord = Discord()
+        with closing(self.pilot()):
+            pass
+
+    def pilot(self):
+        return discord_server.Session(self.folder, owner=OWNER, guild=GUILD, channel='2002',
+                                      bot=BOT, api=self.discord.api)
 
     def add(self, updated, *tags):
         n = self.db.execute('SELECT count(*) FROM captures').fetchone()[0] + 1
-        key = relay.capture(self.db, f'https://www.instagram.com/reel/Synthetic_{n}/', note=SECRET)['id']
+        with closing(self.pilot()) as session:
+            session.queue.enqueue(str(n), f'https://www.instagram.com/reel/Synthetic_{n}/', SECRET, START)
+            with session.db:
+                session.db.execute("INSERT INTO sent VALUES(?,'ack',?)", (str(n), str(800 + n)))
+            key = bridge.process_one(session.queue, self.db, clock=lambda: START)['capture']
         relay.analyze(self.db, key, SECRET, list(tags), SECRET, SECRET)
         self.touch(key, updated)
         return key
@@ -155,6 +169,16 @@ class Week(unittest.TestCase):
 
 
 class Suppression(Base):
+    def test_invalid_ack_remote_blocks_weekly_before_lookup(self):
+        self.add(START)  # Source ID 1.
+        with closing(self.pilot()) as session:
+            for remote in ('', 'bad', '1', '0', '９', '9' * 21):
+                with self.subTest(remote=remote):
+                    with session.db:
+                        session.db.execute("UPDATE sent SET remote=? WHERE stage='ack'", (remote,))
+                    with self.assertRaises(ValueError): self.run_once()
+                    self.assertFalse(self.discord.calls)
+
     def test_nothing_fresh_makes_no_request(self):
         self.add(START - 1, 'quantization')
         relay.resolve(self.db, self.add(START), 'dismissed', 'No'); self.touch(2, START)
@@ -232,8 +256,15 @@ class Target(Base):
         self.assertEqual(self.run_once(), 'sent')
         self.assertEqual([c[:5] for c in self.discord.contents], ['[1/3]', '[2/3]', '[3/3]'])
 
+    def test_first_wrong_channel_does_not_bind(self):
+        self.add(START)
+        with self.assertRaises(TargetError): self.connect(channel='4005').run(NOW)
+        self.assertFalse((self.folder / 'weekly.sqlite3').exists())
+        self.assertEqual(self.run_once(), 'sent')
+
     def test_ledger_is_bound_to_one_target(self):
-        self.connect().close()
+        self.add(START)
+        self.assertEqual(self.run_once(), 'sent')
         for change in ({'bot': '7'}, {'owner': '7'}, {'guild': '7'}, {'channel': '7'}):
             with self.subTest(change), self.assertRaisesRegex(ValueError, 'wrong target'): self.connect(**change)
 
@@ -269,6 +300,62 @@ class SplitDelivery(Base):
         self.assertEqual(self.discord.contents, ['[1/2]\n' + first, '[2/2]\n' + second])
 
 
+class Ledger(Base):
+    def test_unchecked_completed_week_requires_every_part(self):
+        self.add(START); self.long_digest()
+        self.assertEqual(self.run_once(), 'sent')
+        weekly = self.connect()
+        with weekly.db: weekly.db.execute('DELETE FROM weekly_checks')
+        self.discord.calls.clear()
+        self.assertEqual(self.run_once(), 'duplicate')  # Intact legacy completion.
+        with weekly.db: weekly.db.execute('DELETE FROM parts WHERE part=3')
+        self.assertEqual(self.run_once(), 'uncertain')
+        with self.assertRaises(ValueError): weekly.settle('2026-12-27')
+        self.assertFalse(self.discord.calls)
+
+    def test_unreserved_body_never_becomes_a_delivery(self):
+        self.add(START - DAY * 7)
+        self.assertEqual(self.run_once(NOW - DAY * 7), 'sent')
+        weekly = self.connect()
+        with weekly.db:
+            weekly.db.execute("INSERT INTO weeks VALUES('2026-12-27', ?, 0)", (SECRET,))
+        self.discord.calls.clear()
+        self.assertEqual(self.run_once(), 'uncertain')
+        self.assertFalse(self.discord.calls)
+
+    def test_corrupt_partial_never_resumes_or_settles(self):
+        self.add(START); self.long_digest()
+        def lose(n):
+            if n == 2: raise TimeoutError
+        self.discord.after_post = lose
+        self.assertEqual(self.run_once(), 'uncertain')
+        weekly = self.connect()
+        backup = sqlite3.connect(':memory:'); self.addCleanup(backup.close)
+        weekly.db.backup(backup)
+        self.discord.calls.clear()
+        for sql in ("UPDATE weeks SET body=substr(body,1,4400)||'other'",
+                    'UPDATE weeks SET done=1', 'DELETE FROM weekly_checks',
+                    'DELETE FROM parts WHERE part=2', 'DELETE FROM parts',
+                    'UPDATE parts SET part=4 WHERE part=1',
+                    "UPDATE parts SET remote='777' WHERE part=2"):
+            with self.subTest(sql=sql):
+                backup.backup(weekly.db)
+                with weekly.db: weekly.db.execute(sql)
+                self.assertEqual(self.run_once(), 'uncertain')
+                with self.assertRaises(ValueError): weekly.settle('2026-12-27')
+                self.assertFalse(self.discord.calls)
+
+    def test_owner_confirmed_first_absence_allows_retry(self):
+        self.add(START)
+        def reject(n):
+            if n == 1: raise TimeoutError
+        self.discord.on_post = reject
+        self.assertEqual(self.run_once(), 'uncertain')
+        self.connect().settle('2026-12-27')
+        self.assertEqual(self.run_once(), 'sent')
+        self.assertEqual(self.discord.contents, ['Weekly digest\nPrepared: #1'])
+
+
 class Partial(Base):
     def test_malformed_bot_record_refuses_delivery(self):
         self.add(START)
@@ -290,11 +377,11 @@ class Partial(Base):
         self.assertEqual(weekly.run(NOW), 'uncertain')
         self.assertEqual(self.discord.attempts, 2)
 
-    def fail(self, *_): raise OSError(SECRET)
+    def outage(self, *_): raise OSError(SECRET)
 
     def test_failed_part_waits_then_resumes_original_text(self):
         self.add(START); self.long_digest()
-        self.discord.on_post = lambda n: self.fail() if n == 2 else None
+        self.discord.on_post = lambda n: self.outage() if n == 2 else None
         self.assertEqual(self.run_once(), 'uncertain')
         self.assertEqual(self.run_once(), 'uncertain')
         self.assertEqual(self.discord.attempts, 2)  # Part 3 not tried, part 2 not repeated.
@@ -307,7 +394,7 @@ class Partial(Base):
         self.assertEqual(self.run_once(), 'duplicate')
 
     def test_lost_acknowledgment_is_settled_without_resending(self):
-        self.add(START); self.discord.after_post = self.fail
+        self.add(START); self.discord.after_post = self.outage
         self.assertEqual(self.run_once(), 'uncertain')
         self.discord.messages.append({'id': '77', 'channel_id': CHANNEL, 'content': 'other',
                                       'author': {'id': BOT, 'bot': True}})
@@ -320,6 +407,24 @@ class Partial(Base):
         self.assertEqual(self.run_once(), 'uncertain')
         author['id'] = BOT
         weekly.settle('2026-12-27', '901')
+        self.assertEqual(self.run_once(), 'duplicate')
+        self.assertEqual(self.discord.attempts, 1)
+
+    def test_same_text_requires_exact_week_and_part_proof(self):
+        self.add(START); self.discord.after_post = self.outage
+        self.assertEqual(self.run_once(), 'uncertain')
+        original = self.discord.messages[0]
+        for n, change in enumerate(({}, {'nonce': None}, {'nonce': 'weekly-2026-12-20-1'},
+                                    {'nonce': 'weekly-2026-12-27-2'},
+                                    {'nonce': original['nonce'], 'week': '2026-12-20'},
+                                    {'nonce': original['nonce'], 'part': 2})):
+            with self.subTest(change=change):
+                other = dict(original, id=str(2000 + n))
+                other.pop('nonce'); other.update(change)
+                self.discord.messages.append(other)
+                with self.assertRaises(ValueError): self.connect().settle('2026-12-27', other['id'])
+                self.assertEqual(self.run_once(), 'uncertain')
+        self.connect().settle('2026-12-27', original['id'])
         self.assertEqual(self.run_once(), 'duplicate')
         self.assertEqual(self.discord.attempts, 1)
 
@@ -337,7 +442,7 @@ class Partial(Base):
         self.assertEqual(self.discord.attempts, 1)
 
     def test_mismatch_blocks_recording_and_retry(self):
-        changes = [{'content': 'other'}, {'guild_id': '7'}, {'guild_id': None},
+        changes = [{'content': 'other'}, {'guild_id': '7'}, {'guild_id': None}, {'nonce': 'unrelated'},
                    {'webhook_id': '7'}, {'author': {'id': '7', 'bot': True}},
                    {'author': {'id': BOT, 'bot': False}}, {'channel_id': '7'}]
         for n, change in enumerate(changes):

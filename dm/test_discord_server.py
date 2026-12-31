@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import bridge
 import relay
-from pilot import committed
+from pilot import PilotError, committed
 from roundtrip import FIRST, OTHER, REEL, SECOND, SHARE, Rehearsal
 
 OWNER, STRANGER, BOT, GUILD, CHANNEL = '1001', '1002', '3003', '4004', '2002'
@@ -449,7 +449,68 @@ class ResultTest(ServerCase):
         session.cycle()
         self.assertEqual(self.jobs(), ['11'])
 
+    def test_dm_refuses_enrolled_sibling_before_opening_queue(self):
+        from discord_dm import Session as DM
+        from relay_queue import Queue
+        self.connect().close()
+        for sibling in ('server.sqlite3', 'relay.sqlite3', 'queue.sqlite3'):
+            for swapped in (False, True):
+                if sibling == 'queue.sqlite3' and swapped:
+                    continue
+                with self.subTest(sibling=sibling, swapped=swapped), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    queue = root / 'queue.sqlite3'
+                    (root / sibling).write_bytes((self.root / sibling).read_bytes())
+                    if swapped:
+                        Queue(queue).close()
+                    if queue.exists():
+                        queue.chmod(0o640)  # Even Queue's permission repair must not run.
+                    def snapshot():
+                        return {p.name: (p.stat().st_mode, p.read_bytes()) for p in root.iterdir()}
+                    before = snapshot()
+                    try:
+                        with closing(DM(root, OWNER, CHANNEL, self.discord)):
+                            refused = False
+                    except ValueError:
+                        refused = True
+                    self.assertEqual(self.discord.calls, [])
+                    self.assertEqual(snapshot().keys(), before.keys())
+                    self.assertEqual(snapshot(), before)
+                    self.assertTrue(refused)
+
+    def test_manual_dm_checks_siblings_before_transport(self):
+        from unittest.mock import Mock
+        from pilot import Pilot
+        from relay_queue import Queue
+        self.connect().close()
+        for sibling in ('server.sqlite3', 'relay.sqlite3'):
+            with self.subTest(sibling=sibling), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with closing(Queue(root / 'queue.sqlite3')) as queue:
+                    transport = Mock()
+                    transport.events.return_value = []
+                    pilot = Pilot(transport, queue, OWNER, CHANNEL)
+                    (root / sibling).write_bytes((self.root / sibling).read_bytes())
+                    with self.assertRaisesRegex(PilotError, '^storage$'):
+                        pilot.run()
+                    with self.assertRaisesRegex(PilotError, '^storage$'):
+                        pilot.handle({'id': '500', 'type': 0, 'channel_id': CHANNEL,
+                                      'author': {'id': OWNER}, 'content': REEL})
+                    self.assertEqual(transport.mock_calls, [])
+                    self.assertEqual(committed(root / 'queue.sqlite3'), [])
+
+    def test_enrolled_queue_refuses_preexisting_dm_pilot(self):
+        self.listening()
+        with self.assertRaisesRegex(PilotError, '^storage$'):
+            self.trip.ingest({'id': '500', 'type': 0, 'channel_id': CHANNEL, 'author': {'id': OWNER},
+                              'content': f'{REEL} {FIRST}'})
+        self.assertEqual(self.jobs(), [])
+
     def test_jobs_from_the_dm_path_are_never_announced_here(self):
+        # Only a legacy unbound server can share a queue with old DM jobs.
+        with closing(sqlite3.connect(self.root / 'server.sqlite3')) as db, db:
+            db.execute('CREATE TABLE binding(id INTEGER PRIMARY KEY, owner TEXT, guild TEXT, channel TEXT, bot TEXT)')
+            db.execute('INSERT INTO binding VALUES(1,?,?,?,?)', (OWNER, GUILD, CHANNEL, BOT))
         session = self.listening()
         self.trip.ingest({'id': '500', 'type': 0, 'channel_id': '2002', 'author': {'id': OWNER},
                           'content': f'{REEL} {FIRST}'})

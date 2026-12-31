@@ -6,12 +6,15 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 
 import bridge
+import pilot_store
 import relay
+import relay_queue
 from relay_queue import Queue
 from youtube_intake import is_youtube
 
@@ -52,8 +55,27 @@ def main():
     root = args.folder
     if root.is_symlink() or not root.is_dir() or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         parser.error('use an existing private directory (0700)')
+    if args.submit:
+        # Opening Queue can create, chmod or migrate it before intake checks run.
+        relay_queue.require_dm_folder(root)
+    server = root / 'server.sqlite3'
+    if server.exists():
+        with closing(sqlite3.connect(server.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+            if relay_queue.identity(db):
+                for name in ('queue.sqlite3', 'relay.sqlite3'):
+                    path = root / name
+                    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                        raise ValueError('missing pilot store')
     if args.submit or args.waiting or args.retry is not None:
         with closing(Queue(root / 'queue.sqlite3')) as queue:
+            with queue.reader() as conn:
+                bound = relay_queue.identity(conn)
+            if bound or server.exists() and (root / 'relay.sqlite3').exists():
+                uri = (root / 'relay.sqlite3').absolute().as_uri() + '?mode=ro'
+                with closing(sqlite3.connect(uri, uri=True)) as library:
+                    pilot_store.worker_pair(queue, library)
+            if bound and args.submit:
+                raise ValueError('submit through the server inbox')
             if args.submit:
                 raw = sys.stdin.buffer.read(16385)
                 if len(raw) > 16384:

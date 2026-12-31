@@ -11,7 +11,8 @@ FORBIDDEN = re.compile(r'://|@|<#|\bwww\.|\.(?:com|net|org|io|gg|co|me|ai|dev|ap
 
 
 def is_id(value):
-    return isinstance(value, str) and ID.fullmatch(value) is not None
+    return (isinstance(value, str) and ID.fullmatch(value) is not None
+            and int(value) < 2**64)
 
 
 def allowed(event, owner_id):

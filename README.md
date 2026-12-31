@@ -23,6 +23,16 @@ The offline DM demo checks identity, durable receipts, restarts and lost acknowl
 
 `python3 -B dm/discord_dm.py FOLDER check --live` reads channel metadata only. `accept MESSAGE_ID --live` in place of `check --live` reads that DM, queues valid input and can post a receipt or input help. Run the local worker separately against the same folder. `result MESSAGE_ID --live` can post a status or context request after processing. Pass the incoming message ID, not the receipt ID. For a direct Reel, accept a plain reply to a recorded receipt or status using the reply's own ID to add context. Unresolved share links need a new direct link. No private notes or draft text are echoed. Stop on uncertainty and inspect the DM before retrying: remote acceptance followed by a local crash can duplicate a reply. No automatic retries of Discord requests.
 
+### Manual weekly delivery (paused by default)
+
+Start a new server pilot in an empty private directory (0700). Initialize the server inbox before starting the worker. Its first session binds the server, queue and library to one random pilot ID in a single SQLite transaction. Enrolled queues accept new jobs only through the server inbox; legacy DMs and `worker.py --submit` are refused even if opened before enrollment. `check` does not initialize anything. Existing unbound server pilots can continue intake and processing, but cannot deliver weekly. There is no automatic migration of existing captures. Keep legacy folders separate; never copy individual databases or mix manual captures into a weekly pilot.
+
+Weekly validates the complete library snapshot, including older matches, against the original queue jobs and acknowledged server messages. Missing receipts, foreign stores or unlinked sources stop delivery. Keep the original queue history. Restore all stores together from a consistent backup if needed. This guards against accidental mix-ups, not deliberate database rewriting or a cloned pilot.
+
+`python3 -B dm/discord_server.py FOLDER weekly --live` is a one-shot send, not a preview or schedule. Only after authorization, supply the server adapter's private environment (`RELAY_DISCORD_TOKEN`, `RELAY_OWNER_ID`, `RELAY_BOT_ID`, `RELAY_GUILD_ID`, `RELAY_CHANNEL_ID` for the bound inbox) and a separate `RELAY_WEEKLY_CHANNEL_ID`. Each part requires the configured bot and owner alone in that guild and a text channel named `weekly` at that ID. No inbox, DM or setup-chat fallback.
+
+Use only an initialized owner-only server pilot with its original server, queue and pilot library files together. Keep `weekly.sqlite3` with them; do not replace individual files. Unlike the rolling local `relay.py digest` preview, this sends the last completed Sunday-to-Sunday UTC week within 48 hours of its end. Empty, duplicate and stale runs exit silently. A failed target check can be retried after correction; confirmed parts are retained. On uncertainty stop, inspect #weekly and use `Weekly.settle` only with verified evidence before resuming. Inbox reconcile does not settle weekly parts.
+
 ### Compare capture trials
 
 `python3 -B compare_capture.py --demo` uses fictional timings. See `--help` for the JSON format. Use synthetic case labels and the same start point for both routes. Check missed cases alongside median time: a route that misses slow cases may look faster. No phone or Discord access is needed.

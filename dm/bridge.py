@@ -8,6 +8,7 @@ import sys
 import time
 
 import relay
+import pilot_store
 
 PRODUCER = 'bridge'
 DRAFT_FIELDS = {'title', 'tags', 'outcome', 'next_step'}
@@ -39,6 +40,7 @@ def process_one(queue, db, *, resolver=None, analyzer=None, caption_provider=Non
     'stale' means the lease ran out and nothing was acknowledged. Storage errors propagate,
     leaving the job leased until it expires.
     """
+    pilot = pilot_store.worker_pair(queue, db)
     started = clock()
     job = queue.claim(started, lease)
     if job is None: return None
@@ -55,7 +57,10 @@ def process_one(queue, db, *, resolver=None, analyzer=None, caption_provider=Non
     if url is None: return finish('retry', 'link-unavailable')
     # The resolver may have been slow, and another worker may own the job by now.
     if clock() >= started + lease: return finish('retry', 'lease-expired')
-    try: key = relay.capture(db, url, note=job['note'], message_id=job['message_id'], arrival=job['id'])['id']
+    if pilot_store.worker_pair(queue, db, job) != pilot:
+        raise ValueError('pilot changed')
+    try: key = relay.capture(db, url, note=job['note'], message_id=job['message_id'], arrival=job['id'],
+                             queued=(pilot, job['url']) if pilot else None)['id']
     except ValueError: return finish('waiting', 'capture-rejected')
 
     # relay.analyze always appends, so a replay must notice a draft that was already recorded.

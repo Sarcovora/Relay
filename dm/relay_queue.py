@@ -6,7 +6,8 @@ import secrets
 import sqlite3
 import stat
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 MAX_ATTEMPTS = 3
 RETRY_DELAY = 10
@@ -16,6 +17,8 @@ MAX_TIME = 1e12
 MAX_TOKEN_CHARS = 128
 MAX_JOB_ID = 2**63 - 1
 SCHEMA_VERSION = 3
+SERVER_VERSION = 4  # Only queues enrolled by a new server pilot.
+PILOT = "CREATE TABLE pilot_identity(id INTEGER PRIMARY KEY CHECK(id=1), pilot TEXT NOT NULL)"
 
 # Why a job is waiting. Fixed codes only, so a reason can never carry private text.
 # The database enforces this list too: changing it needs a new schema version.
@@ -63,11 +66,43 @@ _MIGRATE_V2 = (
 )
 
 
-def _is_queue(conn, version):
-    """Accept only the jobs table, including the two v2 reason lists."""
+def identity(conn, schema='main'):
+    found = conn.execute(f"SELECT sql FROM {schema}.sqlite_master WHERE name='pilot_identity'").fetchall()
+    if not found:
+        return None
+    if len(found) != 1 or found[0][0] != PILOT:
+        raise ValueError('invalid pilot schema')
+    rows = conn.execute(f'SELECT id,pilot FROM {schema}.pilot_identity').fetchall()
+    if len(rows) != 1 or rows[0][0] != 1 or not re.fullmatch('[0-9a-f]{32}', rows[0][1]):
+        raise ValueError('invalid pilot identity')
+    return rows[0][1]
+
+
+def require_dm_folder(folder):
+    """Any surviving enrollment rules out DM use, even if the queue was replaced."""
+    for name in ('server.sqlite3', 'relay.sqlite3', 'queue.sqlite3'):
+        path = folder / name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('invalid inbox file')
+        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+            if identity(db) is not None:
+                raise ValueError('submit through the server inbox')
+
+
+def _is_queue(conn, version, schema='main'):
+    """Only jobs (including both v2 reason lists), plus the mandatory v4 identity."""
     found = conn.execute(
-        "SELECT name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
+        f"SELECT name, sql FROM {schema}.sqlite_master WHERE name NOT GLOB 'sqlite_*'"
     ).fetchall()
+    if version == SERVER_VERSION:
+        if not identity(conn, schema): return False
+        found = [row for row in found if row[0] != 'pilot_identity']
+    elif version not in (1, 2, SCHEMA_VERSION):
+        return False
     if len(found) != 1 or found[0][0] != 'jobs':
         return False
     sql = re.sub(r'\s+,', ',', found[0][1]).split()
@@ -133,6 +168,7 @@ class Queue:
         # An absolute path keeps ":memory:" and "" from selecting volatile storage.
         path = os.path.abspath(os.fsdecode(path))
         self._lock = threading.Lock()
+        self._intake_pilot = None
         with _OPEN_LOCK:
             _secure_file(path)
             self._conn = sqlite3.connect(
@@ -150,7 +186,7 @@ class Queue:
     def _initialize(self):
         with self._transaction() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == SCHEMA_VERSION and _is_queue(conn, version):
+            if version in (SCHEMA_VERSION, SERVER_VERSION) and _is_queue(conn, version):
                 return
             if version == 0 and not conn.execute(
                 "SELECT 1 FROM sqlite_master"
@@ -181,6 +217,26 @@ class Queue:
                     self._conn.execute("ROLLBACK")
                 raise
 
+    @contextmanager
+    def reader(self):
+        """Inspect the same connection used to claim jobs, never a reopened path."""
+        with self._lock:
+            yield self._conn
+
+    def bind_server_intake(self, pilot):
+        """Pin this server session's handle after its stores have been paired."""
+        with self.reader() as conn:
+            if identity(conn) != pilot:
+                raise ValueError('wrong server queue')
+            self._intake_pilot = pilot
+
+    def require_unbound(self):
+        with self.reader() as conn:
+            if identity(conn) is not None:
+                raise ValueError('submit through the server inbox')
+            folder = Path(conn.execute('PRAGMA database_list').fetchone()[2]).parent
+        require_dm_folder(folder)
+
     def enqueue(self, message_id, url, note, now):
         """Return the durable job id; a replayed message_id keeps the original."""
         _check_match("message_id", message_id, _MESSAGE_ID)
@@ -188,6 +244,9 @@ class Queue:
         _check_note(note)
         _check_seconds("now", now, MAX_TIME)
         with self._transaction() as conn:
+            # Enrollment can occur while a DM is fetched or stdin is blocked.
+            if identity(conn) != self._intake_pilot:
+                raise ValueError('wrong intake for queue')
             row = conn.execute(
                 "SELECT id FROM jobs WHERE message_id = ?", (message_id,)
             ).fetchone()
