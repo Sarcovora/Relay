@@ -47,6 +47,7 @@ def blocked(page,u):
 
 def shortfall(out,r):
     """Why a playback that returned a result still left a channel empty."""
+    if not out.get('speech_en') and r.get('audio_error'):return 'recoverable',r['audio_error']
     if not out.get('speech_en') and r.get('speech_error'):return 'recoverable','transcription_unavailable'
     if not out.get('frames'):return 'recoverable','frame_sheet_unavailable' if r.get('frames_error') else 'too_few_frames'
     if r.get('no_audio_track'):return 'unavailable','no_audio_track'
@@ -79,6 +80,30 @@ def route(d,fallback):
         if 'warnings' in out:out['warnings']=[w for w in out['warnings'] if not w.startswith('Video not recovered')]
     return out
 
+def playback_samples(r,audio,result):
+    """Only complete audio can establish coverage or be sent to ASR."""
+    if r.get('noAudio') is True:
+        if r['size']:raise Gap('recoverable','incomplete_playback')
+        result['no_audio_track']=True
+        return ()
+    try:
+        m.command(['ffmpeg','-v','error','-protocol_whitelist','pipe','-f','webm','-i','pipe:0','-t','181','-ar','16000','-ac','1',str(audio)],input=base64.b64decode(r['audio'],validate=True))
+        with wave.open(str(audio)) as w:
+            frames=w.getnframes()
+            pcm=w.readframes(frames)
+            if len(pcm)!=frames*w.getnchannels()*w.getsampwidth():
+                raise wave.Error('truncated PCM')
+            samples=array.array('h',pcm)
+    except (OSError,RuntimeError,ValueError,subprocess.SubprocessError,wave.Error,EOFError):
+        result['audio_error']='audio_decode_failed'
+        return ()
+    seconds=len(samples)/16000
+    if not duration_ok(seconds,r['duration']):
+        result['audio_error']='incomplete_playback'
+        return ()
+    result.update(seconds=round(seconds,2),coverage=True)
+    return samples
+
 def capture(url,js,cdp,goto,wait):
     def browser(u):
         goto(u);cdp('Page.bringToFront');wait();time.sleep(1)
@@ -98,20 +123,13 @@ def capture(url,js,cdp,goto,wait):
             if not r.get('ok') and r.get('why') in REFUSALS:raise Gap('unavailable',REFUSALS[r['why']])
             if not r.get('ok') or not same_post(js('location.origin+location.pathname'),u):raise Gap('recoverable','playback_interrupted')
             if r['size']>4700000 or r['count']>12:raise Gap('unavailable','over_limit')
+            if not 0<r['duration']<=180:raise Gap('recoverable','incomplete_playback')
             r['audio']=''.join(js(f'window.relayDone.audio.slice({n},{n+131072})') for n in range(0,r['size'],131072))
             r['images']=[js(f'window.relayDone.images[{n}]') for n in range(r['count'])]
             with tempfile.TemporaryDirectory(dir=m.SCRATCH) as tmp:
                 audio=Path(tmp)/'a.wav'; sheet=Path(tmp)/'sheet.jpg'
-                if r.get('noAudio') is True:
-                    if r['size'] or not 0<r['duration']<=180:raise Gap('recoverable','incomplete_playback')
-                    samples=()
-                    result=dict(url=u,seconds=round(r['duration'],2),coverage=False,no_audio_track=True)
-                else:
-                    m.command(['ffmpeg','-v','error','-protocol_whitelist','pipe','-f','webm','-i','pipe:0','-t','181','-ar','16000','-ac','1',str(audio)],input=base64.b64decode(r['audio'],validate=True))
-                    with wave.open(str(audio)) as w: samples=array.array('h',w.readframes(w.getnframes()))
-                    seconds=len(samples)/16000
-                    if not duration_ok(seconds,r['duration']):raise Gap('recoverable','incomplete_playback')
-                    result=dict(url=u,seconds=round(seconds,2),coverage=True)
+                result=dict(url=u,seconds=round(r['duration'],2),coverage=False)
+                samples=playback_samples(r,audio,result)
                 if audible(samples):
                     try:speech=m.command([str(m.CUE/'.venv/bin/python'),'-B','-m','cue.tools','bench-asr',str(audio)],cwd=m.CUE).decode().partition('text:')[2].strip()
                     except (OSError,RuntimeError,subprocess.SubprocessError,UnicodeError):

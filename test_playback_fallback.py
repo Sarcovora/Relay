@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -228,6 +229,44 @@ class Fallback(t.Scratch):
     def test_interrupted_playback_is_recoverable(self):
         self.player = dict(ok=False)
         self.assertGap(check.check(t.U), 'recoverable', 'playback_interrupted')
+
+    def test_bad_audio_keeps_all_samples_without_claiming_speech(self):
+        self.player.update(count=12, duration=10)
+        for failure in ('corrupt', 'short', 'truncated'):
+            with self.subTest(failure=failure):
+                def run(args, **kw):
+                    if args[0]=='ffmpeg' and failure=='corrupt':
+                        raise subprocess.CalledProcessError(1, 'ffmpeg')
+                    if args[0]=='ffmpeg' and failure=='truncated':
+                        with wave.open(args[-1], 'wb') as wav:
+                            wav.setparams((1, 2, 16000, 160000, 'NONE', 'not compressed'))
+                            wav.writeframes(b'\x00\x40' * 160000)
+                        # Drop PCM without updating the header; 9.8s passes duration tolerance.
+                        with open(args[-1], 'r+b') as f:
+                            f.truncate(f.seek(0, 2) - (160000 - 156800) * 2)
+                        return b''
+                    if args[0]=='magick':
+                        self.assertEqual(len(args[2:args.index('-tile')]), 12)
+                    self.assertNotIn('bench-asr', args)
+                    return self.run_program(args, **kw)  # one second of audible PCM
+                self.command.side_effect = run
+                result = check.check(t.U)
+                self.assertEqual(result['status'], 'partial')
+                self.assertEqual(result['seconds'], 10)
+                self.assertFalse(result['coverage'])
+                self.assertNotIn('speech_en', result)
+                self.assertGap(result, 'recoverable', 'incomplete_playback' if failure=='short' else 'audio_decode_failed', ['speech'])
+                self.assertEqual(self.left(), [Path(result['frames']).name])
+                preview.discard(result)
+                self.assertEqual(self.left(), [])
+
+    def test_invalid_video_duration_never_recovers_frames(self):
+        for duration in (0, 181, float('nan')):
+            self.player.update(count=12, duration=duration)
+            result = check.check(t.U)
+            self.assertNotIn('frames', result)
+            self.assertGap(result, 'recoverable', 'incomplete_playback')
+            self.assertEqual(self.left(), [])
 
     def test_failed_transcription_is_recoverable(self):
         self.speech = subprocess.TimeoutExpired('asr', 90)

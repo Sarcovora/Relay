@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import subprocess as sp
 import tempfile
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 SCRATCH = Path.home()/'.hermes/cache/scratch'
 CUE = Path.home()/'dev/Cue'
@@ -48,9 +48,10 @@ def page(url):
 class Metadata(HTMLParser):
     caption = ''
     cover = ''
-    def __init__(self,code=None):
+    def __init__(self,code=None,permalink=None):
         super().__init__()
         self.code=code
+        self.permalink=permalink
         self.urls=[]; self.videos=[]; self.stills=[]; self.objects=[]
         self.anchor=None; self.ld=False; self.broken=False
 
@@ -86,6 +87,16 @@ class Metadata(HTMLParser):
         if tag=='img' and 'EmbeddedMediaImage' in classes and self.matches(self.anchor):
             self.stills.append(data.get('src'))
         if tag=='meta' and data.get('property')=='og:url': self.urls.append(data.get('content'))
+        if tag=='link' and 'canonical' in (data.get('rel') or '').lower().split():
+            href=(data.get('href') or '').strip()
+            try:
+                # Never let a malformed absolute URL inherit the permalink host.
+                if self.permalink and href and not urlsplit(href).scheme:
+                    if not href.startswith('///') and not re.search(r'[\s\\\x00-\x1f]',href):
+                        href=urljoin(self.permalink,href)
+            except ValueError:
+                href=''
+            self.urls.append(href)
         if tag=='meta' and data.get('property') in ('og:video','og:video:url','og:video:secure_url'):
             self.videos.append(data.get('content'))
         if tag=='meta' and data.get('property')=='og:image':
@@ -185,19 +196,28 @@ def extract(link, output, *, local=None, ocr=False):
 def inspect(link,fetch=page,*,ocr=False):
     url = resolve(link)
     code=url.split('/')[-2]
-    meta = Metadata(code)
-    meta.feed(fetch(url))
+    def verified_metadata(html):
+        response=Metadata(code,url)
+        response.feed(html)
+        if all(map(response.matches,response.urls)):
+            return response
+
+    meta=verified_metadata(fetch(url)) or Metadata(code)
     if re.match(r'(?i)(log in to|login to|sign up for|welcome back to instagram)',meta.caption.strip()):
         meta.caption=''
     output = dict(url=url,caption=meta.caption,warnings=[],status='caption_only' if meta.caption else 'waiting')
+    transcript=meta.transcript()
+    if transcript:
+        output.update(public_transcript=transcript,status='transcript_only')
     seen=set(); still=None; broken=0
     for suffix in ('embed/captioned/','embed/','canonical'):
         if suffix=='canonical': media=meta.video()
         else:
             html=fetch(url+suffix)
+            embed=verified_metadata(html)
+            if embed is None: continue
             media=media_url(html,code)
             if not media:
-                embed=Metadata(code); embed.feed(html)
                 broken+=int(embed.broken)
                 if not embed.broken and len(embed.stills)==1 and valid_media(embed.stills[0]):
                     still=still or embed.stills[0]
@@ -215,9 +235,6 @@ def inspect(link,fetch=page,*,ocr=False):
     if output['status']=='media_available': return output
     output['access_gap']='extraction_failed' if seen else ('embed_unavailable' if broken==2 else 'no_verified_video')
     output['warnings'].append('Video not recovered; check available evidence before requesting more context')
-    transcript=meta.transcript()
-    if transcript:
-        output.update(public_transcript=transcript,status='transcript_only')
     for field,src in (('still',still),('cover',meta.cover)):
         if not valid_media(src): continue
         try:
